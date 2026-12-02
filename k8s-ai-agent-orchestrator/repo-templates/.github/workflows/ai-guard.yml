@@ -1,0 +1,36 @@
+name: AI Agent PR 质量与防作弊门禁
+
+on:
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  ai-pr-guard:
+    # 仅针对 AI 自动创建的分支触发严格防作弊检查（也可对所有 PR 开启）
+    if: startsWith(github.head_ref, 'ai/issue-')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout PR Code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 1. 防作弊检测（禁止删改历史测试断言或跳过测试）
+        run: |
+          echo "检查是否引入了 skip / only 测试跳过标记..."
+          DIFF_ADDED=$(git diff origin/${{ github.base_ref }}...HEAD --unified=0 | grep '^+' | grep -v '^+++' || true)
+          if echo "$DIFF_ADDED" | grep -E "(@pytest\.mark\.skip|\.skip\(|\.only\(|t\.Skip\()" ; then
+            echo "❌ 门禁拦截：检测到新增了跳过测试（skip/only）的标记！"
+            exit 1
+          fi
+
+      - name: 2. 依赖变更审计（防止未经授权引入新依赖）
+        run: |
+          CHANGED_DEPS=$(git diff --name-only origin/${{ github.base_ref }}...HEAD | grep -E "(package\.json|go\.mod|requirements\.txt|pom\.xml|Cargo\.toml)$" || true)
+          if [ -n "$CHANGED_DEPS" ]; then
+            echo "⚠️ 警告：本次 PR 修改了依赖清单文件 ($CHANGED_DEPS)，请人工 Reviewer 重点审查新增依赖的合规性！"
+          fi
+
+      - name: 3. 运行仓库统一门禁校验
+        run: |
+          make verify

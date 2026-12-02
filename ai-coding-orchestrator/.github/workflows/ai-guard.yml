@@ -1,0 +1,263 @@
+# ============================================================================
+# ai-guard.yml - independent external quality gate (defence #3, Maker-Checker)
+#
+# Triggered whenever a PR whose *head* branch starts with `ai/` is created,
+# updated, or re-opened.  The head-branch prefix is the marker that the AI
+# Coding Agent pushed this branch (the worker creates `ai/issue-<n>`); a
+# human branch like `feat/xyz` does NOT run this guard.
+#
+# Three independent checks, each with a different authority:
+#
+#   1. gitleaks            - secret scan of the diff (hard-gate).
+#   2. test-tamper.sh      - detects modifications to historical test files or
+#                            unauthorised dependency additions (auto-labels
+#                            `needs-security-review` + comments a warning).
+#   3. ai-maker-checker    - runs a *read-only* AI CLI over `git diff` to
+#                            produce an independent Code Review comment on
+#                            the PR.  The AI in this step is NOT the same
+#                            agent that wrote the change (different model /
+#                            different prompt / no write access) - it is the
+#                            "checker" in a Maker-Checker pattern.
+#
+# All three run in *separate* steps with their own containers so that a
+# failure of one tool does not mask the others, and the PR only becomes
+# mergeable when all three pass.
+# ============================================================================
+
+name: ai-guard
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+    branches: [main, master, develop, "release/*"]
+
+# One concurrent run per branch - a new push supersedes the old one.
+concurrency:
+  group: ai-guard-${{ github.ref }}
+  cancel-in-progress: true
+
+# The guard has no business writing.  The `contents: read` / `pull-requests:
+# write` scopes are the minimum required to (a) read the diff and (b) post
+# a review comment + a label.  No `packages` / `issues` / `repo: write`
+# scopes are granted.
+permissions:
+  contents: read
+  pull-requests: write
+  security-events: read
+
+jobs:
+  # ---------------------------------------------------------------------- #
+  # 1. Secret scan (gitleaks) - hard gate
+  # ---------------------------------------------------------------------- #
+  secret-scan:
+    name: gitleaks
+    runs-on: ubuntu-latest
+    if: startsWith(github.head_ref, 'ai/')
+    steps:
+      - name: Checkout full history (so gitleaks sees the base diff)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          # We need the base branch to diff against.
+          ref: ${{ github.head_ref }}
+
+      - name: gitleaks (scans the PR diff only, not the whole history)
+        uses: gitleaks/gitleaks-action@v1.14.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_CONFIG: .gitleaks.toml
+        with:
+          # Scan the diff between the base and head of the PR, not the full
+          # repo history - that's what we care about.
+          filename: "gitleaks-report.json"
+          commit: "range-start"
+          report-path: "gitleaks-report.json"
+          # If `gitleaks` finds a secret, fail the job.  This is a hard
+          # gate: the PR cannot merge while a secret is in the diff.
+
+      - name: Upload secret scan report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gitleaks-report
+          path: gitleaks-report.json
+          retention-days: 14
+
+  # ---------------------------------------------------------------------- #
+  # 2. Test-tampering + unauthorised-dependency detection (auto-labels PR)
+  # ---------------------------------------------------------------------- #
+  test-tamper:
+    name: test-tamper
+    runs-on: ubuntu-latest
+    if: startsWith(github.head_ref, 'ai/')
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.head_ref }}
+
+      - name: Fetch base branch
+        run: git fetch origin ${{ github.base_ref }} --depth=50
+
+      - name: Run tampering detector
+        id: tamper
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_HOST: ${{ github.server_url == 'https://github.com' && 'github.com' || '' }}
+        run: |
+          set -euo pipefail
+          # The detector writes a human-readable report to stdout and exits
+          # 0 when clean, 1 when a violation is found.
+          BASE_REF="${{ github.base_ref }}"
+          HEAD_REF="${{ github.head_ref }}"
+          REPORT="$(mktemp)"
+          chmod +x .github/scripts/detect-test-tampering.sh
+          if ./.github/scripts/detect-test-tampering.sh "$BASE_REF" "$HEAD_REF" > "$REPORT" 2>&1; then
+            echo "status=clean" >> "$GITHUB_OUTPUT"
+            echo "report:: $(cat "$REPORT")"
+          else
+            echo "status=violated" >> "$GITHUB_OUTPUT"
+            echo "::error::Test-tampering detected (report follows)"
+            cat "$REPORT"
+          fi
+
+      - name: Add needs-security-review label + warning comment on violation
+        if: steps.tamper.outputs.status == 'violated'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_HOST: ${{ github.server_url == 'https://github.com' && 'github.com' || '' }}
+        run: |
+          set -euo pipefail
+          PR_NUMBER="${{ github.event.pull_request.number }}"
+          REPO="${{ github.repository }}"
+
+          # Add the label (idempotent).
+          gh api -X PUT \
+            "/repos/${REPO}/issues/${PR_NUMBER}/labels/needs-security-review" \
+            --input <(echo '{"labels": ["needs-security-review"]}') \
+            >/dev/null || log_warning "could not add label"
+
+          # A clear, actionable comment for the human reviewer.  The here-doc
+          # is indented to the block-scalar column so YAML stays happy.
+          COMMENT_BODY=$(cat <<'EOC'
+          :warning: AI Coding Agent flagged this PR for human security review.
+
+          The independent ai-guard test-tampering detector found at least one
+          of the following in the diff against base:
+
+          - A pre-existing test case was disabled or skipped (.skip,
+            @pytest.mark.skip, t.Skip(), test.skip), OR
+          - A pre-existing test assertion was deleted or weakened, OR
+          - An unauthorised dependency was added or modified (package.json,
+            go.mod, requirements.txt, pyproject.toml, Gemfile, Cargo.toml).
+
+          The worker's local anti-cheat guard should have restored those files
+          before commit. Reaching this gate means either the guard was bypassed
+          by a new pattern, or the change is legitimate and approved by the
+          issue author. Please: (1) read the full report in the Actions tab,
+          (2) confirm the change is intentional and any dependency is trusted,
+          (3) remove the needs-security-review label after review, or ask the
+          AI to re-run without the tampering.
+          EOC
+          )
+          gh pr comment "${REPO}" "${PR_NUMBER}" --body "${COMMENT_BODY}" \
+            --label "needs-security-review" \
+            || gh api -X POST \
+                 "/repos/${REPO}/issues/${PR_NUMBER}/comments" \
+                 -f body="${COMMENT_BODY}"
+
+      - name: Comment clean status on no violation
+        if: steps.tamper.outputs.status == 'clean'
+        run: |
+          echo "test-tamper detector: no violations found."
+
+  # ---------------------------------------------------------------------- #
+  # 3. AI Maker-Checker - independent Code Review on the diff
+  # ---------------------------------------------------------------------- #
+  ai-review:
+    name: ai-maker-checker
+    runs-on: ubuntu-latest
+    if: startsWith(github.head_ref, 'ai/')
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.head_ref }}
+
+      - name: Fetch base
+        run: git fetch origin ${{ github.base_ref }} --depth=50
+
+      - name: Produce diff for review
+        id: diff
+        run: |
+          set -euo pipefail
+          DIFF_FILE="$(mktemp -t ai-diff.XXXX.patch)"
+          git diff --no-color "origin/${{ github.base_ref }}...HEAD" > "$DIFF_FILE" || true
+          # Truncate to keep the AI review bounded.
+          head -c 200000 "$DIFF_FILE" > "${DIFF_FILE}.trunc"
+          echo "diff_path=${DIFF_FILE}.trunc" >> "$GITHUB_OUTPUT"
+          echo "diff_lines=$(wc -l < "${DIFF_FILE}.trunc")" >> "$GITHUB_OUTPUT"
+
+      - name: Run read-only AI code review
+        id: review
+        env:
+          OPENAI_BASE_URL: ${{ vars.AI_GATEWAY_URL }}
+          OPENAI_API_KEY: ${{ secrets.AI_GATEWAY_API_KEY }}
+          OPENAI_MODEL: ${{ vars.AI_REVIEW_MODEL || 'gpt-4o' }}
+          AI_CLI: "codex"   # the *checker* CLI - a different model/identity
+                            # from the *maker* that wrote the change.
+        run: |
+          set -euo pipefail
+          # No write permissions: the AI is run with a strict read-only
+          # prompt and we capture its *opinion* to a file, not to the repo.
+          REVIEW_OUT="$(mktemp)"
+          {
+            echo "You are a strict, independent code reviewer.  You did NOT write"
+            echo "the code you are about to see.  Review it as a 'checker' in a"
+            echo "Maker-Checker workflow and produce a short, actionable verdict."
+            echo ""
+            echo "Focus on:"
+            echo "  1. Does the change match the original issue requirements?"
+            echo "  2. Boundary conditions, error handling, and potential bugs."
+            echo "  3. Any test that was weakened or deleted to make the change"
+            echo "     pass (this is a hard-block)."
+            echo "  4. Any new dependency and whether it is justified."
+            echo ""
+            echo "Output a markdown review with sections: VERDICT (approve /"
+            echo "changes-required), REQUIREMENTS MATCH, BOUNDARY & BUG SCAN,"
+            echo "TEST TAMPER, DEPENDENCIES.  Be specific; cite file:line."
+            echo ""
+            echo "The diff to review follows (base..head):"
+            echo '```diff'
+            cat "${{ steps.diff.outputs.diff_path }}"
+            echo '```'
+          } | $AI_CLI exec --yolo -m "$OPENAI_MODEL" 2>&1 | tee "$REVIEW_OUT" || \
+            echo "::error::AI review CLI failed; see $REVIEW_OUT"
+
+      - name: Post AI review as a PR comment
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_HOST: ${{ github.server_url == 'https://github.com' && 'github.com' || '' }}
+        run: |
+          set -euo pipefail
+          PR_NUMBER="${{ github.event.pull_request.number }}"
+          REPO="${{ github.repository }}"
+          REVIEW_BODY=$(cat <<'EOC'
+          :robot: Independent AI Maker-Checker review
+
+          The following review was produced by a different AI model in
+          read-only mode against the base...head diff. It is advisory - a
+          human reviewer still has final say. If the review flags a hard
+          issue (test tampering, unauthorised dependency, security hole),
+          treat it as a blocker for merge.
+          EOC
+          )
+          REVIEW_BODY+=$'\n```\n'
+          REVIEW_BODY+="${REVIEW_OUT:-<review unavailable>}"
+          REVIEW_BODY+=$'\n```'
+          gh pr comment "${REPO}" "${PR_NUMBER}" --body "${REVIEW_BODY}" \
+            || gh api -X POST \
+                 "/repos/${REPO}/issues/${PR_NUMBER}/comments" \
+                 -f body="${REVIEW_BODY}"

@@ -1,0 +1,487 @@
+# ============================================================================
+# AI Coding Orchestrator - Kubernetes manifests
+#
+# Components:
+#   1. Namespace
+#   2. RBAC (ServiceAccount + minimal Role/RoleBinding for the orchestrator)
+#   3. Secrets (templates - DO NOT commit real values)
+#   4. Orchestrator Deployment + Service
+#   5. Worker Job template (the orchestrator creates these dynamically; this
+#      block documents the exact shape + safety settings it produces)
+#
+# Apply order: namespace -> rbac -> secrets -> orchestrator
+# ============================================================================
+
+---
+# ----------------------------------------------------------------------------
+# 1. Namespace
+# ----------------------------------------------------------------------------
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ai-orchestrator
+  labels:
+    app.kubernetes.io/part-of: ai-coding-orchestrator
+
+---
+# ----------------------------------------------------------------------------
+# 2. RBAC - least-privilege for the orchestrator
+#
+# The orchestrator only ever:
+#   * creates Jobs in the `ai-orchestrator` namespace
+#   * reads/pods/logs to report status (optional)
+# It NEVER gets cluster-admin or node access.
+# ----------------------------------------------------------------------------
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ai-orchestrator
+  namespace: ai-orchestrator
+  labels:
+    app.kubernetes.io/name: ai-orchestrator
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ai-orchestrator-jobs
+  namespace: ai-orchestrator
+  labels:
+    app.kubernetes.io/name: ai-orchestrator
+rules:
+  # Create and read batch/v1 Jobs.
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["create", "get", "list", "watch", "delete"]
+  # Observe the Pod / events / logs for a Job so the orchestrator can report
+  # status back to the issue.  No write access to Pods.
+  - apiGroups: [""]
+    resources: ["pods", "pods/log", "events"]
+    verbs: ["get", "list", "watch"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ai-orchestrator-jobs
+  namespace: ai-orchestrator
+subjects:
+  - kind: ServiceAccount
+    name: ai-orchestrator
+    namespace: ai-orchestrator
+roleRef:
+  kind: Role
+  name: ai-orchestrator-jobs
+  apiGroup: rbac.authorization.k8s.io
+
+---
+# ServiceAccount for the Worker Pods.  The worker does NOT need K8s API
+# access; we mount no token at all (automountServiceAccountToken: false on
+# the Job spec).  The SA still exists so the pod has a well-defined identity
+# and so policy engines can target it.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ai-worker
+  namespace: ai-orchestrator
+  labels:
+    app.kubernetes.io/name: ai-worker
+
+---
+# ----------------------------------------------------------------------------
+# 3. Secrets (TEMPLATE - replace with your real values or use SealedSecrets /
+#    Vault / external-secrets-operator in production)
+#
+# NOTE: the orchestrator needs GITHUB_TOKEN to drive GraphQL + the worker.
+#       The worker also receives OPENAI_* credentials; these come from a
+#       separate secret mounted by envFrom in the Job spec.
+# ----------------------------------------------------------------------------
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ai-orchestrator-secrets
+  namespace: ai-orchestrator
+  labels:
+    app.kubernetes.io/name: ai-orchestrator
+type: Opaque
+stringData:
+  # Set these before applying.  Do NOT commit real tokens.
+  WEBHOOK_SECRET: "CHANGE-ME-shared-secret-between-ghe-and-orchestrator"
+  GITHUB_TOKEN: "CHANGE-ME-ghe-pat-repo-admin-projects"
+  # Project / status field / option ids (see README for how to discover).
+  GHE_PROJECT_ID: "CHANGE-ME-PVT-id"
+  GHE_STATUS_FIELD_ID: "CHANGE-ME-SDF-id"
+  GHE_AI_READY_OPTION_ID: "CHANGE-ME-TODO"
+  GHE_IN_PROGRESS_OPTION_ID: "CHANGE-ME-IN_PROGRESS"
+
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ai-worker-secrets
+  namespace: ai-orchestrator
+  labels:
+    app.kubernetes.io/name: ai-worker
+type: Opaque
+stringData:
+  # OPENAI-compatible endpoint used by codex / ai-cli inside the worker.
+  OPENAI_BASE_URL: "https://ai-gateway.internal/v1"
+  OPENAI_API_KEY: "CHANGE-ME"
+  OPENAI_MODEL: "gpt-4o-mini"
+
+---
+# ----------------------------------------------------------------------------
+# 4. Orchestrator Deployment + Service
+# ----------------------------------------------------------------------------
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ai-orchestrator
+  namespace: ai-orchestrator
+  labels:
+    app.kubernetes.io/name: ai-orchestrator
+    app.kubernetes.io/component: orchestrator
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ai-orchestrator
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: ai-orchestrator
+      annotations:
+        # Re-create Pods when the secret changes.
+        checksum/secret: "sha256:ai-orchestrator-secrets"
+    spec:
+      serviceAccountName: ai-orchestrator
+      automountServiceAccountToken: true   # orchestrator needs API access
+      containers:
+        - name: orchestrator
+          image: ghe.local/ai-coding-orchestrator:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8080
+              name: http
+          envFrom:
+            - secretRef:
+                name: ai-orchestrator-secrets
+          env:
+            - name: K8S_IN_CLUSTER
+              value: "true"
+            - name: NAMESPACE
+              value: "ai-orchestrator"
+            - name: WORKER_IMAGE
+              value: "ghe.local/ai-coding-worker:latest"
+            - name: GHE_BASE_URL
+              value: "https://ghe.example.com"   # <-- change to your GHE host
+            - name: GITHUB_API
+              value: "https://ghe.example.com/api/v3"
+            - name: GHE_GRAPHQL
+              value: "https://ghe.example.com/api/graphql"
+            - name: GHE_PROJECT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: ai-orchestrator-secrets
+                  key: GHE_PROJECT_ID
+            - name: GHE_STATUS_FIELD_ID
+              valueFrom:
+                secretKeyRef:
+                  name: ai-orchestrator-secrets
+                  key: GHE_STATUS_FIELD_ID
+            - name: GHE_AI_READY_OPTION_ID
+              valueFrom:
+                secretKeyRef:
+                  name: ai-orchestrator-secrets
+                  key: GHE_AI_READY_OPTION_ID
+            - name: GHE_IN_PROGRESS_OPTION_ID
+              valueFrom:
+                secretKeyRef:
+                  name: ai-orchestrator-secrets
+                  key: GHE_IN_PROGRESS_OPTION_ID
+            - name: ALLOW_DEV_NO_SIGNATURE
+              value: "false"
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+      terminationGracePeriodSeconds: 30
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ai-orchestrator
+  namespace: ai-orchestrator
+  labels:
+    app.kubernetes.io/name: ai-orchestrator
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: ai-orchestrator
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080
+      protocol: TCP
+
+---
+# Ingress (optional) - point your GHE Webhook at this.  Replace the host.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: ai-orchestrator
+  namespace: ai-orchestrator
+  labels:
+    app.kubernetes.io/name: ai-orchestrator
+spec:
+  ingressClassName: traefik   # <-- adjust to your ingress controller
+  rules:
+    - host: orchestrator.internal.example.com
+      http:
+        paths:
+          - path: /webhook
+            pathType: Prefix
+            backend:
+              service:
+                name: ai-orchestrator
+                port: 80
+  # tls:
+  #   - hosts: ["orchestrator.internal.example.com"]
+  #     secretName: orchestrator-tls
+
+---
+# ----------------------------------------------------------------------------
+# 6. Resource quota + limit range for the worker namespace
+#
+# Defence #4 (K8S sandbox containment): even though the orchestrator's
+# Role only allows `create` on jobs, a mis-configuration or a runaway
+# operator could still spawn Pods that starve the cluster.  This quota
+# caps the *total* number of CPU / memory / Pods across all worker Jobs in
+# the namespace, and the LimitRange enforces per-container ceilings so a
+# single worker cannot exceed them.
+# ----------------------------------------------------------------------------
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: ai-worker-quota
+  namespace: ai-orchestrator
+  labels:
+    app.kubernetes.io/name: ai-worker
+spec:
+  hard:
+    # Total cluster-wide budget for the sandbox namespace.
+    "limits.cpu": "8"
+    "limits.memory": "16Gi"
+    requests.cpu: "2"
+    requests.memory: "4Gi"
+    pods: "16"
+    # Cap emptyDir scratch so a mis-behaving Job cannot fill a node disk.
+    persistentvolumeclaims: "8"
+
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: ai-worker-limits
+  namespace: ai-orchestrator
+  labels:
+    app.kubernetes.io/name: ai-worker
+spec:
+  limits:
+    - type: Container
+      defaultRequest:
+        cpu: 500m
+        memory: 1Gi
+      default:
+        cpu: "1"
+        memory: 2Gi
+      max:
+        cpu: "2"
+        memory: 4Gi
+      min:
+        cpu: 100m
+        memory: 256Mi
+
+---
+# ----------------------------------------------------------------------------
+# 7. NetworkPolicy - worker egress isolation
+#
+# Defence #4: a worker Pod must only reach (a) the internal GHE API, (b) the
+# internal LLM gateway, and (c) the internal package registries.  Everything
+# else - including the K8S API server and internal databases - is blocked.
+#
+# `from` is empty (no ingress to worker Pods) and egress is allow-listed.  A
+# default-deny for the namespace is *not* added here because the
+# orchestrator also lives in this namespace and needs to reach the K8S API;
+# instead we tag worker Pods with `app.kubernetes.io/name: ai-coding-worker`
+# and scope this policy to them.
+# ----------------------------------------------------------------------------
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ai-worker-netpol
+  namespace: ai-orchestrator
+  labels:
+    app.kubernetes.io/name: ai-worker
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: ai-coding-worker
+  policyTypes:
+    - Egress
+    - Ingress
+  # No inbound traffic to worker Pods.
+  ingress: []
+  egress:
+    # 1. DNS resolver (kube-dns / CoreDNS) so the worker can resolve the
+    #    internal hostnames below.  Without this a CNAME/round-robin LLM
+    #    gateway would be unreachable.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    # 2. GitHub Enterprise API + git clone + push + PR creation.
+    #    CHANGE the block CIDR / port to match your GHE network zone.
+    - to:
+        - ipBlock:
+            cidr: "10.40.0.0/16"          # <-- GHE network zone (replace)
+            except:
+              - "10.40.0.1/32"            # exclude the GHE admin/SSH host
+      ports:
+        - { protocol: TCP, port: 443 }
+    # 3. Internal LLM gateway used by codex / ai-cli.
+    #    The hostname is matched via the podSelector on the gateway's own
+    #    namespace, OR you can pin a CIDR here if the gateway is on a
+    #    dedicated IP range.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ai-gateway
+      ports:
+        - { protocol: TCP, port: 443 }
+        - { protocol: TCP, port: 8080 }
+    # 4. Internal package registries (npm / PyPI mirror) if the build
+    #    requires `npm install` / `pip install` for the target project's
+    #    test toolchain.  Comment out to forbid any package fetches.
+    - to:
+        - ipBlock:
+            cidr: "10.41.0.0/24"          # <-- internal registry zone (replace)
+      ports:
+        - { protocol: TCP, port: 443 }
+        - { protocol: TCP, port: 80 }
+    # NOTE: the K8S API server (usually a /32 or /12 block on the control
+    # plane) is NOT listed here, so worker Pods cannot reach it.  The
+    # `automountServiceAccountToken: false` on the Job spec means the Pod
+    # also carries no API token even if a future policy change allows it.
+
+---
+# ----------------------------------------------------------------------------
+# 8. Worker Job template (reference)
+#
+# The orchestrator creates a Job of EXACTLY this shape for every issue.  This
+# document block is provided so reviewers can see the safety settings up front
+# and so `kubectl apply` can be used to dry-run a sample Job manually.
+#
+#   activeDeadlineSeconds: 900   -> hard 15-minute cap; prevents infinite loops
+#   ttlSecondsAfterFinished: 600 -> Job + Pod auto-deleted 10 min after finish
+#   backoffLimit: 0              -> NO retries; a failed attempt is terminal
+#   restartPolicy: Never         -> one-shot sandbox
+#   automountServiceAccountToken: false -> worker has zero K8s API access
+#   resources (requests/limits) -> per-Pod CPU/memory ceilings (defence #4)
+#
+# Network isolation (defence #4): a NetworkPolicy restricts worker Pods to
+# only the internal GHE host, the internal LLM gateway, and the internal
+# package registries.  All other egress - including the K8S API server and
+# internal databases - is blocked.  See `ai-worker-netpol` below.
+#
+# This block is commented out by default so that applying the manifest does
+# not create a real Job.  Uncomment and fill in the env to test manually.
+# ----------------------------------------------------------------------------
+# apiVersion: batch/v1
+# kind: Job
+# metadata:
+#   name: ai-agent-issue-123-1700000000   # <number>-<timestamp>
+#   namespace: ai-orchestrator
+#   labels:
+#     app.kubernetes.io/name: ai-coding-worker
+#     issue.number: "123"
+#     repo: "acme/app"
+# spec:
+#   backoffLimit: 0
+#   activeDeadlineSeconds: 900
+#   ttlSecondsAfterFinished: 600
+#   template:
+#     spec:
+#       restartPolicy: Never
+#       serviceAccountName: ai-worker
+#       automountServiceAccountToken: false
+#       securityContext:
+#         runAsNonRoot: true
+#         fsGroup: 1000
+#       containers:
+#         - name: worker
+#           image: ghe.local/ai-coding-worker:latest
+#           workingDir: /workspace
+#           env:
+#             - name: GITHUB_TOKEN
+#               valueFrom:
+#                 secretKeyRef: { name: ai-orchestrator-secrets, key: GITHUB_TOKEN }
+#             - name: GHE_BASE_URL
+#               value: "https://ghe.example.com"
+#             - name: REPO
+#               value: "acme/app"
+#             - name: ISSUE_NUMBER
+#               value: "123"
+#             - name: DEFAULT_BRANCH
+#               value: "main"
+#           envFrom:
+#             - secretRef:
+#                 name: ai-worker-secrets
+#           resources:
+#             requests: { cpu: 500m, memory: 1Gi }
+#             limits:   { cpu: 2, memory: 4Gi }
+#           securityContext:
+#             runAsNonRoot: true
+#             allowPrivilegeEscalation: false
+#             readOnlyRootFilesystem: true
+#             capabilities: { drop: ["ALL"] }
+#           volumeMounts:
+#             - { name: workspace, mountPath: /workspace }
+#             - { name: tmp, mountPath: /tmp }
+#       volumes:
+#         - { name: workspace, emptyDir: { sizeLimit: 10Gi } }
+#         - { name: tmp, emptyDir: {} }

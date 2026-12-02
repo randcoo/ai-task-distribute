@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# ---------------------------------------------------------------------------
+# Placeholder `ai-cli` - an internal CLI that speaks the OpenAI-compatible API
+# driven by OPENAI_BASE_URL / OPENAI_API_KEY / OPENAI_MODEL.  Behaves
+# identically to `codex-placeholder` so the entrypoint can pick either.
+# ---------------------------------------------------------------------------
+set -euo pipefail
+exec /usr/local/bin/codex "$@"

@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# ---------------------------------------------------------------------------
+# Placeholder `codex` CLI.
+#
+# In production, replace this with the real `codex` or internal `ai-cli`
+# binary pre-installed at /usr/local/bin/codex.  This stub lets the whole
+# pipeline be exercised in dev environments: it honours the same non-
+# interactive flag surface (`--yolo`, `--full-auto`, `exec`, `prompt`) and,
+# when `CODX_PLACEHOLDER_EDIT=1` is set, makes a deterministic edit to a
+# file so the commit/PR path can be tested without a live LLM.
+# ---------------------------------------------------------------------------
+set -euo pipefail
+
+log() { echo "[codex:placeholder] $*" >&2; }
+
+# Parse the subcommand / flags the entrypoint uses.
+CMD=""
+PROMPT_FILE=""
+YOLO=0
+FULL_AUTO=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    exec) CMD="exec"; shift ;;
+    --yolo|--full-auto|--auto) YOLO=1; FULL_AUTO=1; shift ;;
+    --prompt) PROMPT_FILE="$2"; shift 2 ;;
+    --prompt-file) PROMPT_FILE="$2"; shift 2 ;;
+    -m|--model) shift 2 ;;
+    --) shift; break ;;
+    -*) log "ignoring flag: $1"; shift ;;
+    *) CMD="${CMD} $1"; shift ;;
+  esac
+done
+
+log "subcommand=${CMD:-prompt} yolo=${YOLO} full_auto=${FULL_AUTO}"
+
+# If an explicit edit was requested for placeholder testing, apply it.
+if [[ "${CODX_PLACEHOLDER_EDIT:-0}" == "1" && -n "${CODEX_EDIT_FILE:-}" && -n "${CODEX_EDIT_CONTENT:-}" ]]; then
+  log "applying deterministic edit to ${CODEX_EDIT_FILE}"
+  printf '%s\n' "$CODEX_EDIT_CONTENT" > "${CODEX_EDIT_FILE}"
+  log "placeholder edit applied; tests would run here"
+  exit 0
+fi
+
+# Default behaviour: simulate an agent run that makes no file changes.
+# This is what the real CLI would do when it cannot / does not need to change
+# anything - the entrypoint then reports "no changes" and posts a comment.
+log "placeholder run complete - no source changes made"
+exit 0

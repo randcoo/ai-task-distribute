@@ -1,0 +1,6 @@
+# Do not ship these into the orchestrator image.
+__pycache__/
+*.pyc
+.env
+tests/
+.git/

@@ -1,0 +1,60 @@
+# Gitleaks configuration for the AI Coding Orchestrator's `ai-guard` CI.
+#
+# The gitleaks-action in .github/workflows/ai-guard.yml scans the PR diff
+# against these rules.  We layer a few project-specific rules on top of the
+# built-in `gitleaks` defaults:
+#   * GITHUB_TOKEN / GHE tokens (the worker's primary credential)
+#   * OPENAI_API_KEY / any LLM gateway bearer
+#   * Kubernetes service-account token (the classic mis-injection)
+#   * AWS keys (common in mixed-repo environments)
+#
+# The base gitleaks defaults already cover AWS / GCP / Slack / GitHub PAT /
+# GitLab / npm / Slack / Stripe; we only add the LLM + K8S ones here.
+
+title = "Gitleaks config - AI Coding Orchestrator"
+
+[allowlist]
+  # Test fixtures and this config file itself must not be scanned as secrets.
+  paths = [
+    '''\.gitleaks\.toml$''',
+    '''\.github/scripts/.*$''',
+    '''_fixture\.py$''',
+    '''test_.*\.py$''',
+  ]
+  # Inline allow-lists (regex on the matched value).
+  regexes = [
+    # The orchestrator's README/manifests deliberately show "CHANGE-ME" as a
+    # placeholder; gitleaks should not treat that as a real secret.
+    { regex = '''CHANGE-ME-.*''', description = "placeholder value" },
+  ]
+
+[rules]
+
+  # GHE personal-access tokens.  A GHE PAT is typically a 40-char hex or
+  # `ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_` string.
+  [rules.ghe-pat]
+    description = "GitHub / GHE personal access token"
+    regex = '''(gh[pousr]_)[A-Za-z0-9]{32,}'''
+    entropy = 3.0
+    tags = ["secret", "github"]
+
+  # OpenAI-compatible API keys (the worker's LLM gateway).
+  [rules.openai-key]
+    description = "OpenAI / LLM-gateway API key"
+    regex = '''sk-[A-Za-z0-9]{20,}'''
+    entropy = 3.0
+    tags = ["secret", "llm"]
+
+  # Kubernetes service-account tokens are JWTs: three base64url segments
+  # separated by dots.  They must never appear in a repo.
+  [rules.k8s-sa-token]
+    description = "Kubernetes service-account JWT"
+    regex = '''eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}'''
+    tags = ["secret", "kubernetes"]
+
+  # Generic bearer headers (an AI coding agent should never commit its own
+  # auth header to source).
+  [rules.bearer-header]
+    description = "Committed Bearer auth header"
+    regex = '''Bearer\s+[A-Za-z0-9\-_\.]{20,}'''
+    tags = ["secret", "auth"]
